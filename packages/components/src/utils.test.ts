@@ -1,9 +1,12 @@
+import zodToJsonSchema from 'zod-to-json-schema'
 import {
     removeInvalidImageMarkdown,
     convertRequireToImport,
     COMMONJS_REQUIRE_REGEX,
     IMPORT_EXTRACTION_REGEX,
-    executeJavaScriptCode
+    executeJavaScriptCode,
+    createZodSchemaFromJSON,
+    configureStructuredOutput
 } from './utils'
 
 describe('removeInvalidImageMarkdown', () => {
@@ -286,4 +289,148 @@ describe('NodeVM sandbox — availableDependencies allowlist', () => {
         const result = await executeJavaScriptCode(`const { Client } = require('pg'); return typeof Client`, {}, { timeout: 10000 })
         expect(result).toBe('function')
     }, 15000)
+})
+
+describe('createZodSchemaFromJSON', () => {
+    it('converts array items defined as JSON Schema object nodes instead of treating type/properties as fields', () => {
+        const schema = createZodSchemaFromJSON({
+            answer: { type: 'string', description: 'Value of the answer' },
+            children: {
+                type: 'array',
+                items: {
+                    type: 'object',
+                    properties: {
+                        value: { type: 'string', description: "Value of the children's answer" }
+                    }
+                }
+            }
+        })
+
+        const jsonSchema = zodToJsonSchema(schema) as any
+        expect(jsonSchema.properties.children.items).toEqual({
+            type: 'object',
+            properties: {
+                value: { type: 'string', description: "Value of the children's answer" }
+            },
+            required: ['value'],
+            additionalProperties: false
+        })
+
+        const parsed = schema.parse({ answer: 'ok', children: [{ value: 'child' }] })
+        expect(parsed).toEqual({ answer: 'ok', children: [{ value: 'child' }] })
+    })
+
+    it('handles integer, enum inside array items, nullable type arrays, and required fields', () => {
+        const schema = createZodSchemaFromJSON({
+            jobPosting: {
+                type: 'array',
+                items: {
+                    type: 'object',
+                    properties: {
+                        basicData: {
+                            type: 'object',
+                            properties: {
+                                title: { type: 'string' },
+                                workingTimes: { type: 'string' }
+                            },
+                            required: ['title']
+                        },
+                        numberOfPersons: { type: 'integer' },
+                        activity: {
+                            type: 'array',
+                            items: {
+                                type: 'string',
+                                enum: ['activity.flyerverteiler', 'activity.verkostung']
+                            }
+                        },
+                        additionalInfo: { type: ['string', 'null'] }
+                    },
+                    required: ['basicData', 'numberOfPersons', 'activity']
+                }
+            }
+        })
+
+        const jsonSchema = zodToJsonSchema(schema) as any
+        const itemProps = jsonSchema.properties.jobPosting.items.properties
+        expect(itemProps.basicData.required).toEqual(['title'])
+        expect(itemProps.numberOfPersons).toEqual({ type: 'integer' })
+        expect(itemProps.activity.items).toEqual({
+            type: 'string',
+            enum: ['activity.flyerverteiler', 'activity.verkostung']
+        })
+        expect(itemProps.additionalInfo).toEqual({ type: ['string', 'null'] })
+
+        const parsed = schema.parse({
+            jobPosting: [
+                {
+                    basicData: { title: 'Engineer' },
+                    numberOfPersons: 2,
+                    activity: ['activity.flyerverteiler'],
+                    additionalInfo: null
+                }
+            ]
+        })
+        expect(parsed.jobPosting[0].numberOfPersons).toBe(2)
+        expect(() =>
+            schema.parse({
+                jobPosting: [
+                    {
+                        basicData: { title: 'Engineer' },
+                        numberOfPersons: 2,
+                        activity: ['invalid.value']
+                    }
+                ]
+            })
+        ).toThrow()
+    })
+
+    it('supports root JSON Schema object nodes and typed additionalProperties', () => {
+        const schema = createZodSchemaFromJSON({
+            type: 'object',
+            properties: {
+                labels: {
+                    type: 'object',
+                    additionalProperties: { type: 'string' }
+                }
+            },
+            required: ['labels']
+        })
+
+        const jsonSchema = zodToJsonSchema(schema) as any
+        expect(jsonSchema.type).toBe('object')
+        expect(jsonSchema.properties.labels).toEqual({
+            type: 'object',
+            additionalProperties: { type: 'string' }
+        })
+        expect(schema.parse({ labels: { env: 'prod' } })).toEqual({ labels: { env: 'prod' } })
+    })
+
+    it('wires jsonArray schemas cleanly in configureStructuredOutput', () => {
+        let capturedSchema: any
+        const mockLLM = {
+            withStructuredOutput: jest.fn((schema: any) => {
+                capturedSchema = schema
+                return mockLLM
+            })
+        } as any
+
+        configureStructuredOutput(mockLLM, [
+            {
+                key: 'items',
+                type: 'jsonArray',
+                description: 'Extracted items',
+                jsonSchema: JSON.stringify({
+                    name: { type: 'string' },
+                    tags: { type: 'array', items: { type: 'string', enum: ['a', 'b'] } }
+                })
+            }
+        ])
+
+        expect(mockLLM.withStructuredOutput).toHaveBeenCalledTimes(1)
+        const jsonSchema = zodToJsonSchema(capturedSchema) as any
+        expect(jsonSchema.properties.items.items.properties.tags.items).toEqual({
+            type: 'string',
+            enum: ['a', 'b']
+        })
+    })
 })
